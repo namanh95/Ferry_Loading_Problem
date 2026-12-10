@@ -1,0 +1,807 @@
+
+\documentclass[11pt]{article}
+
+\usepackage[a4paper,margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{amsthm}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{enumitem}
+\usepackage{microtype}
+\usepackage[hidelinks]{hyperref}
+\usepackage{url}
+
+\newtheorem{theorem}{Theorem}
+\newtheorem{proposition}{Proposition}
+\newtheorem{lemma}{Lemma}
+\newtheorem{corollary}{Corollary}
+\theoremstyle{definition}
+\newtheorem{assumption}{Assumption}
+\newtheorem{definition}{Definition}
+
+
+\title{Candidate Restriction for Dynamic Freight Terminal Assignment}
+\author{Nam Anh Quach}
+\date{}
+
+\begin{document}
+
+\maketitle
+
+
+\begin{abstract}
+Freight terminals repeatedly assign waiting loads to a limited set of eligible resources. A short list can simplify each solve, but several loads may compete for the same attractive position. We study this trade-off in two synthetic applications: vehicle placement on ferry lanes and shipment assignment to outbound doors. A common model identifies when a shortlist retains a full-model optimum and separates pruning loss from solver termination. In nine held-out ferry manifests, retaining eight positions per vehicle leaves 57.7\% of assignment variables available and yields a median objective gap of 2.45\%. Across 27 ordinary dynamic comparisons the ferry controllers agree on loading, deferrals and waiting. In a new outbound-door experiment, retaining two doors per shipment recovers the optimum in 54 of 90 states with a learned ranking and 43 with a handling-cost ranking. With three doors both rankings recover 78 optima. The results show where learning improves on direct cost and where widening the shortlist matters more.
+
+\end{abstract}
+
+\noindent\textbf{Keywords:} freight terminals, dynamic assignment, candidate restriction, neural ranking, mixed-integer optimization.
+
+\section{Introduction}
+At a freight terminal, a decision that looks inexpensive for one shipment can consume the only practical resource for another. A vehicle placed in a ferry lane uses length, mass allowance and an ordered position. A shipment directed to an outbound door consumes handling capacity before the departure window closes. Both operators can defer a load, but waiting carries a cost. How many alternatives should the optimizer retain for each load when it revises the current allocation?
+
+The applications differ in their physical rules. Ro-Ro stowage must preserve vessel and discharge constraints \cite{ovstebo2011stowage,puisa2021}. Dock scheduling couples access to doors with the timing of transfers and dispatch \cite{boysen2010}. We isolate one decision common to both: screening eligible load--resource pairs before optimizing a joint assignment.
+
+In parallel, neural combinatorial optimization has developed rapidly. Pointer networks demonstrated that neural architectures can learn variable-length combinatorial mappings \cite{vinyals2015}. Reinforcement-learning approaches subsequently learned constructive policies for routing and graph optimization problems \cite{bello2016,khalil2017,nazari2018}. Attention-based models further improved the quality and transferability of learned routing heuristics \cite{kool2019}. More recent work has emphasized graph neural networks (GNNs) as a natural representation for combinatorial problems because they encode relational structure and permutation invariance \cite{cappart2021}.
+
+The earlier NGFLO preprint introduced a neural vehicle--lane scorer, adaptive candidate expansion and solver routing for ferry loading \cite{quachpre}. We retain its ferry benchmark as the first case study and identify the scope of its timing measurements. This article formulates the decision at terminal level and adds a second case with a direct-cost comparator, an independently trained scorer and an exact dynamic-programming reference. Keeping candidate width fixed allows us to compare rankings. Varying width within each ranking shows how much joint assignment flexibility is worth.
+
+\section{Related Literature}
+
+\subsection{Ro-Ro stowage and vehicle-ferry loading}
+
+The vehicle-ferry loading problem belongs to the broader family of Ro-Ro stowage problems, in which wheeled cargo is assigned to finite deck areas subject to vessel and handling constraints. A central difficulty is that cargo placement affects not only space utilization but also stability, accessibility, loading and discharge operations, and ultimately voyage economics.
+
+Early optimization-based work established mixed-integer formulations for Ro-Ro stowage and developed specialized heuristics for operationally realistic instances. {\O}vsteb{\o} et al.~\cite{ovstebo2011stowage} considered cargo selection, quantity decisions, and vehicle placement for ships operating on predefined routes, combining a mathematical formulation with a tailored heuristic. {\O}vsteb{\o} et al.~\cite{ovstebo2011routing} extended the planning scope by integrating routing, scheduling, and stowage decisions and showed that larger planning scopes can improve operational coordination but also substantially increase computational difficulty.
+
+The physical realism of Ro-Ro stowage models has subsequently been strengthened. Puisa~\cite{puisa2021} formulated optimal Ro-Ro deck stowage as a mixed-integer linear program and explicitly incorporated improved treatments of vessel stability, fire safety, and cargo-handling efficiency. Parvasi et al.~\cite{parvasi2022} further considered multiple ports, multiple decks, optional cargo, and ship-stability constraints in a Ro-Ro stowage formulation. Collectively, this literature establishes that realistic ferry loading cannot be reduced to a one-dimensional capacity problem: viable models must account for heterogeneous cargo and interacting physical and operational restrictions.
+
+Recent maritime optimization also reinforces the need for scalable algorithms beyond a single static stowage model. Automotive maritime planning has been formulated as a mixed-integer optimization problem across Ro-Ro and container modes, with decomposition-based solution procedures used to reduce solution time \cite{automotive2025}. At the fleet level, demand-driven Ro-Ro scheduling under heterogeneous vehicle demand has likewise been treated with large-scale neighborhood search to handle capacity-utilization and demand-fulfillment trade-offs \cite{wang2025roro}. Although these studies operate at planning levels different from deck-level loading, they confirm that Ro-Ro operations increasingly require scalable optimization under heterogeneous demand and capacity constraints.
+
+Related container-loading and loading-constrained vehicle-routing research provides complementary methodological foundations. Bortfeldt and W{\"a}scher~\cite{bortfeldt2013} reviewed the wide range of practical constraints that distinguish real container loading from idealized geometric packing. Iori et al.~\cite{iori2007} developed an exact approach for vehicle routing with two-dimensional loading constraints, while Gendreau et al.~\cite{gendreau2008} proposed a tabu-search heuristic for the same integrated routing-loading setting. Fuellerer et al.~\cite{fuellerer2009} used ant-colony optimization for two-dimensional loading vehicle routing. These studies demonstrate how packing and routing decisions become strongly coupled when spatial feasibility must be preserved.
+
+A substantial share of the Ro-Ro stowage literature is static or batch-oriented, with the relevant cargo set assumed to be known when optimization begins. However, this is not universal: direct ferry and Ro-Ro studies have also examined stochastic arrival order and dynamically revealed cargo. The next subsection reviews these dynamic predecessors explicitly. The remaining methodological challenge is therefore not merely to make Ro-Ro loading dynamic, but to retain operational fidelity while accelerating repeated constrained re-optimization.
+
+\subsection{Dynamic and stochastic decision making}
+
+Dynamic optimization arises when information becomes available gradually and decisions must be revised over time. Pillac et al.~\cite{pillac2013} provide a general taxonomy of dynamic vehicle-routing problems, distinguishing the degree and evolution of information availability. Ritzinger et al.~\cite{ritzinger2016} survey dynamic and stochastic routing models and emphasize that real-time operations require methods capable of balancing anticipatory planning with computational responsiveness.
+
+Direct ferry and Ro-Ro studies already establish that stochastic or dynamic cargo availability is an important operational problem. Bayliss et al.~\cite{bayliss2021queue} model vehicle-ferry loading with stochastic terminal arrival order as a two-stage stochastic optimization problem coupling dockside queue policy and onboard packing. Main et al.~\cite{main2023dynamic} study dynamic Ro-Ro stowage with cargo arriving over time and propose both a mixed-integer formulation and a heuristic that balance cargo revenue against handling and fuel-related costs. More recently, Heinold et al.~\cite{heinold2026voi} formulate stochastic-dynamic Ro-Ro cargo handling as a sequential decision process that jointly addresses operation sequencing, tug assignment, and cargo positioning under uncertainty. These contributions show that dynamic Ro-Ro decision making is not an unaddressed problem class; the remaining question is how learning can be integrated with exact, feasibility-preserving optimization to accelerate repeated loading decisions.
+
+These ideas are directly relevant to ferry loading. Let $\mathcal{V}_t$ denote the vehicle set known at time $t$. Under stochastic arrivals,
+\begin{equation}
+\mathcal{V}_{t+1}
+=
+\mathcal{V}_{t}
+\cup
+\mathcal{A}_{t+1}
+\setminus
+\mathcal{D}_{t+1},
+\end{equation}
+where $\mathcal{A}_{t+1}$ represents newly revealed vehicles and $\mathcal{D}_{t+1}$ represents vehicles that leave the decision set through loading, cancellation, or reassignment. The loading problem therefore changes after every material event.
+
+Online packing research provides a close geometric analogue. Ha et al.~\cite{ha2017} study an online three-dimensional container-loading problem in which items are not known in advance and must be packed as they arrive. Zhao et al.~\cite{zhao2021} formulate online 3D bin packing as a constrained Markov decision process and introduce a prediction-and-projection mechanism that masks infeasible placement actions. Song et al.~\cite{song2023} subsequently combine packing and corrective unpacking decisions through deep reinforcement learning, showing the value of explicit recovery mechanisms in online packing. These studies illustrate the fundamental trade-off between immediate space utilization and preserving useful capacity for future items. A similar effect appears in ferry loading: a locally attractive placement may fragment a lane or block a region that would have greater value for future vehicles.
+
+Learning can be used to approximate such future opportunity costs. Joe and Lau~\cite{joelau2020} formulate a dynamic vehicle-routing problem with stochastic customers as a Markov decision process and combine deep reinforcement learning with a simulated-annealing routing heuristic. Soeffker et al.~\cite{soeffker2024} show that anticipatory value-function approximations can benefit from preserving balanced residual resources for future stochastic requests. Andersen et al.~\cite{andersen2024} further demonstrate that the timing of re-optimization itself can materially affect dynamic-routing performance. These results are important for the present study because they support a hybrid and anticipatory principle: a learned value representation can guide fast real-time decisions while structured optimization retains control of the underlying combinatorial search.
+
+These studies motivate a state-dependent value representation for ferry loading. If $a_t$ denotes a candidate loading action and $s_{t+1}$ the resulting state, an anticipatory decision rule may evaluate
+\begin{equation}
+Q_{\theta}(s_t,a_t)
+=
+r(s_t,a_t)
++
+\gamma V_{\theta}(s_{t+1}),
+\end{equation}
+where $r(s_t,a_t)$ captures immediate loading performance and $V_{\theta}$ estimates the value of the remaining deck configuration. This mechanism provides a way to learn the future cost of consuming scarce or structurally valuable space.
+
+\subsection{Neural combinatorial optimization}
+
+Neural combinatorial optimization seeks to learn policies or heuristics for discrete optimization problems from data. Vinyals et al.~\cite{vinyals2015} introduced pointer networks, showing that attention mechanisms can produce output sequences whose length depends on the input and can therefore represent combinatorial structures. Bello et al.~\cite{bello2016} combined neural sequence models with reinforcement learning to learn heuristics for combinatorial optimization without requiring optimal labels for every training instance.
+
+Graph-based representations provide another major strand of the literature. Khalil et al.~\cite{khalil2017} combine reinforcement learning with graph embeddings to learn constructive heuristics for several NP-hard graph problems. This perspective is particularly attractive for vehicle-ferry loading because the problem can be represented as a heterogeneous compatibility graph linking vehicles, lanes, decks, and operational constraints.
+
+In routing, Nazari et al.~\cite{nazari2018} demonstrate reinforcement-learning policies for the vehicle-routing problem, while Kool et al.~\cite{kool2019} develop an attention-based architecture that obtains strong results across several routing variants. The attention formulation is relevant because the ferry-loading decision is also relational: the desirability of assigning a vehicle to a location depends on the attributes of other vehicles, remaining capacities, and the global vessel state.
+
+A broader synthesis is provided by Cappart et al.~\cite{cappart2021}, who review the use of graph neural networks for combinatorial optimization and reasoning. They emphasize two major roles for learned models: acting directly as approximate solvers and enhancing exact optimization procedures. For safety-constrained ferry loading, the second role is particularly compelling because it allows learning to improve computational efficiency without making feasibility depend solely on neural predictions.
+
+\subsection{Learning-guided mathematical optimization}
+
+Mixed-integer programming remains one of the most general tools for expressing discrete operational constraints, but its performance often depends on heuristic decisions inside the solver. This has motivated research on learning to improve branching, node selection, warm starts, and other components of exact optimization.
+
+Lodi and Zarpellon~\cite{lodi2017} survey learning-based branching and identify the potential for statistical models to replace manually designed solver rules. Gasse et al.~\cite{gasse2019} represent a mixed-integer linear program as a bipartite graph linking variables and constraints and train a graph convolutional neural network to imitate strong branching. Their results show that learned branching policies can generalize to instances larger than those observed during training. Labassi et al.~\cite{labassi2022} extend this line of work to learned node comparison in branch-and-bound, while Paulus and Krause~\cite{paulus2023} use graph neural networks to learn diving heuristics for finding high-quality feasible solutions. Balcan et al.~\cite{balcan2022} provide complementary theoretical results on the learnability of cutting-plane choices in branch-and-cut. More recently, Qian et al.~\cite{qian2024} show that message-passing graph neural networks can act as lightweight proxies for linear-programming computations on recurring instance distributions. More broadly, Bengio et al.~\cite{bengio2021} organize the interface between machine learning and combinatorial optimization and argue that learned models are particularly useful for decisions that are expensive to compute repeatedly or traditionally governed by handcrafted heuristics.
+
+This literature suggests an important design principle for ferry loading:
+\begin{equation}
+\boxed{
+\text{learning proposes and prioritizes}
+\quad+\quad
+\text{optimization verifies and enforces}.
+}
+\end{equation}
+Rather than training a neural network to emit a complete loading plan and accepting its output directly, a learned model can reduce the candidate assignment space, construct a warm start, estimate variable biases, or prioritize branching decisions. The mathematical solver can then operate on a substantially smaller or better initialized search space while retaining all hard constraints.
+
+For the proposed framework, the primary mechanism is candidate restriction. If $\mathcal{P}_i$ denotes all potential placements for vehicle $i$, a learned score $q_{ip}^{\theta}$ is used to retain
+\begin{equation}
+\mathcal{N}_K(i)
+\subset
+\mathcal{P}_i,
+\qquad
+|\mathcal{N}_K(i)|=K,
+\end{equation}
+with $K \ll |\mathcal{P}_i|$. The reduced optimization model then fixes
+\begin{equation}
+x_{ip}=0,
+\qquad
+p\notin\mathcal{N}_K(i),
+\end{equation}
+while preserving the original feasibility constraints for all retained decisions. The effectiveness of this mechanism depends on whether the neural model can achieve high recall of assignments that appear in high-quality solutions.
+
+\subsection{Related decisions at network, yard and terminal levels}
+Quach studies stochastic allocation under shared capacity and congestion costs in a network of queues \cite{quacharray}. Backlog in that setting motivates our deferral cost. Establishing recurrence under repeated candidate restriction would require a separate drift analysis. In an intermodal network, Quach represents disruptions as contractions of the joint feasible region \cite{quachannals}. Two distinct mechanisms can therefore remove a placement: a capacity shock changes physical eligibility, while a shortlist may exclude a physically feasible option. We measure the cost of the second mechanism at fixed capacity.
+
+At the yard--vessel interface, Quach and Song optimize the yard queue, accessible FIFO-prefix length and receiving lane for each batch \cite{quachsong}. Their beam limits first-stage batch actions in a two-stage rollout. Our mask limits individual placement variables before a joint assignment solve. Comparisons of the two methods would require common feasible actions, objectives and timing boundaries.
+
+\section{Assignment at a freight terminal}
+At epoch $t$, let $I_t$ denote waiting loads, $P_t$ the available resources and $C_i(s_t)\subseteq P_t$ the eligible resources for load $i$. Decision $z_{ip}=1$ assigns $i$ to $p$, and $y_i=1$ defers it. For residual capacity $b_{pt}$, consumption $a_{ip}$ and operating constraints $\mathcal H(s_t)$, the basic model is
+\[
+ \min_{z,y}\ \sum_{i,p}c_{ip}z_{ip}+\sum_i h_i(s_t)y_i,\qquad
+ y_i+\sum_{p\in C_i(s_t)}z_{ip}=1,\quad
+ \sum_i a_{ip}z_{ip}\le b_{pt},\quad(z,y)\in\mathcal H(s_t).
+\]
+The indicators are binary and each sum uses eligible pairs only. Multiple capacity dimensions and ordered positions can be imposed in $\mathcal H$. The operator ranks resources in $C_i(s_t)$ and fixes assignments outside the first $K$ to zero. The next epoch includes new arrivals and deferred loads still present. Completed assignments constrain the next decision where commitments persist. Section~5 compares optima at a common state. Differences between closed-loop trajectories also depend on earlier decisions.
+
+\begin{center}\begin{tabular}{lll}\toprule
+Element & Ferry terminal & Outbound freight terminal\\\midrule
+Waiting load & Vehicle & Shipment\\
+Receiving resource & Lane on a deck & Dispatch door\\
+Scarce capacity & Length, mass, slots & Handling units per window\\
+Commitment & Boarded lane prefix & Shipment dispatched\\
+Deferral cost depends on & Priority and length & Priority and waiting age\\\bottomrule
+\end{tabular}\end{center}
+
+\subsection{Ferry instantiation: ordered-slot loading}
+At a decision epoch the controller observes the waiting vehicles $I$, the vessel's lane--deck positions $P$, and the vehicles already committed to a lane. A position $p$ denotes one lane on one deck. Position $p$ has usable length $L_p$, mass limit $M_p$, transverse coordinate $a_p$, and a sequence of slots numbered outward from the ramp. Vehicle $i$ has length $\ell_i$, mass $m_i$, discharge rank $d_i\in\{1,2,3\}$, and priority $w_i$. Its compatible positions $C_i$ satisfy the benchmark's width, height, vehicle-class and individual mass restrictions.
+
+Let $x_{ipk}=1$ when vehicle $i$ occupies local slot $k$ of position $p$, and let $y_i=1$ when it remains ashore. The deterministic objective for the current state is
+\[
+ J(x,y)=\sum_{i,p,k} c_{ipk}x_{ipk}+\sum_i(100+18w_i+1.2\ell_i)y_i.
+\]
+The placement coefficient is $0.16(1-\ell_i/L_p)_+ + 0.10 |a_p|m_i/\max(1,M_{\rm lane})+0.008k(4-d_i)$, where $M_{\rm lane}$ is the benchmark lane-mass parameter. A high deferral penalty makes the loss of a feasible placement expensive. The objective is a synthetic score. Its coefficients do not estimate a terminal's monetary costs.
+
+Each vehicle chooses one compatible slot or defers. Write $u_{pk}=\sum_i x_{ipk}$ for slot occupancy. The constraints include
+\[
+ y_i+\sum_{p\in C_i,k}x_{ipk}=1,\qquad
+ u_{p,k+1}\le u_{pk}\le1.
+\]
+For two consecutive occupied slots, the destination rank in the slot closer to the ramp cannot exceed that of its successor. The first vehicle behind a committed prefix must also respect the destination rank of the last vehicle in that prefix. Lane-length, lane-mass and deck-mass constraints use the capacity left after commitment. If $A_c$ and $W_c$ are the signed transverse moment and mass already committed, the combined load must satisfy
+\[
+ \left|A_c+\sum_{i,p,k}a_p m_i x_{ipk}\right|
+ \le b\left(W_c+\sum_{i,p,k}m_i x_{ipk}\right)
+\]
+for the benchmark balance parameter $b$. The implementation also retains the base model's balance test on the residual load alone. This extra restriction can exclude a suffix that would balance the combined load.
+
+The controller solves for uncommitted vehicles, commits a ramp-side prefix, observes cancellations and arrivals, and then solves the updated state. The simulator indexes each new suffix locally. Its reported final-plan checks cover length, mass, balance, duplicate slots and discharge inversions. They do not certify an absolute lane-slot ceiling accumulated across successive suffixes. A deployment with a fixed physical slot limit would also have to bound each suffix by the number of remaining physical slots. We use $\mathcal F(s)$ for the feasible set of the modeled decision problem at state $s$.
+
+\section{Neural scoring and solver routing}
+The scorer operates on a bipartite graph. A vehicle node carries its class, dimensions, mass, priority and discharge rank. A position node carries its deck, lane, capacity and transverse coordinate. An edge represents a compatible assignment. Its features include length and mass ratios, a transverse-moment feature and a destination--deck feature. Two encoders produce 32-dimensional node embeddings. Each node receives the mean embedding of its neighbors. A multilayer perceptron scores each edge using the updated endpoints, the edge features, and graph-wide means of the vehicle and position embeddings.
+
+A certified full-model solution supplies one positive position label for each assigned vehicle. Training uses class-weighted binary cross-entropy and Adam with learning rate $0.002$. The training script checks validation Recall@6 every ten epochs and retains the best checkpoint observed at those checks. A positive label identifies one reference assignment. Other labels can describe equally good stowage plans, particularly on interchangeable lanes.
+
+For each $i$, the scorer ranks the positions in $C_i$. The reduced model permits all slots of the first $\min(K,|C_i|)$ positions and fixes the remaining assignment variables to zero. The implementation enforces these restrictions through variable bounds. The reported retention ratio therefore counts assignment variables available to the solver before presolve.
+
+In the ordinary dynamic benchmark a separate classifier estimates the probability that an unrestricted solve will be difficult. A probability below $0.40$ sends the state directly to the unrestricted model with a 0.40-second solver allowance. Otherwise the controller scores compatible edges and tries $K=6,8,12$ in order with 0.25 seconds per attempt. It stops when a solve returns an incumbent with zero deferrals. If the last attempt has no incumbent or still defers a vehicle, the controller restores all candidates and allows 0.60 seconds for a fallback solve. A feasible incumbent supplies an objective cutoff. The solver does not receive a MIP start. These rules describe the ordinary commitment experiment. Section~\ref{sec:experiments} identifies the different reference allowance in the stress experiment.
+
+\section{What candidate restriction guarantees}
+Fix a state $s$, a scorer and deterministic tie-breaking. Let $F=\mathcal F(s)$, let $F_K$ contain the plans compatible with the retained positions, and write $J^\star$ and $J_K^\star$ for the corresponding minima of the same objective. The following statements about objective values assume that the minima exist. Candidate restriction leaves the deferral variables available.
+
+\begin{proposition}[Feasibility, expansion and exact recovery]
+For $K_1\le K_2$, $F_{K_1}\subseteq F_{K_2}\subseteq F$, and hence $J^\star\le J_{K_2}^\star\le J_{K_1}^\star$. Moreover, $J_K^\star=J^\star$ if and only if at least one unrestricted optimum uses only retained positions.
+\end{proposition}
+\begin{proof}
+The ranking assigns every vehicle a fixed ordering of its compatible positions. Increasing $K$ releases variable bounds and preserves the other constraints. Every plan in the smaller set therefore belongs to the larger set, which proves both inclusions and both inequalities. If an unrestricted optimizer survives the mask, its value attains $J^\star$ in $F_K$. Conversely, a minimizer in $F_K$ with value $J^\star$ is also feasible and optimal in $F$.
+\end{proof}
+Full expansion recovers $F$ provided the initial compatibility screen removes only infeasible assignments. The adaptive policy can stop earlier. A time limit can also leave a positive solver gap after expansion. For $h_p$ slot variables per compatible vehicle at position $p$, the exact pre-presolve retention ratio is
+\[
+ \frac{\sum_i\sum_{p\in C_i(K)}h_p}{\sum_i\sum_{p\in C_i}h_p},
+\]
+where $C_i(K)$ denotes the retained positions and the denominator is positive. This expression accounts for compatibility screening in the unrestricted benchmark.
+
+\subsection{Restriction loss and solver termination}
+For a reduced feasible incumbent $\hat x$, telescoping gives
+\[
+ J(\hat x)-J^\star=(J_K^\star-J^\star)+(J(\hat x)-J_K^\star).
+\]
+We denote the first term by $\Delta_{\mathrm{cand}}$. Both terms are nonnegative. The observed incumbent gap against a certified reference therefore bounds the restriction loss from above. If a post-processing step returns a feasible $\tilde x$, its signed contribution is exactly $J(\tilde x)-J(\hat x)$. When $J^\star>0$, division by $J^\star$ gives the relative gap reported in the static comparison. Neither the number of variables fixed nor the feasibility of an incumbent implies a solve-time bound.
+
+\subsection{Optional opportunity-cost coefficients}
+The experiments use the placement and deferral objective above. The following sensitivity result describes an optional extension. Let $J_T$ and $\widehat J$ share the same base cost, and add placement coefficients $\lambda_V v_{ip}$ and $\lambda_V\hat v_{ip}$, respectively, with $\lambda_V\ge0$. Let $z_{ip}=\sum_k x_{ipk}$.
+
+\begin{lemma}[Perturbation on the retained positions]
+Suppose $|\hat v_{ip}-v_{ip}|\le\varepsilon_V$ for every retained pair $(i,p)$. If a plan $x\in F_K$ assigns at most $N_{\max}$ vehicles, then $|\widehat J(x)-J_T(x)|\le\lambda_V N_{\max}\varepsilon_V$.
+\end{lemma}
+\begin{proof}
+The common base cost cancels when we subtract the two objectives. Every omitted pair has $z_{ip}=0$ because $x\in F_K$. The triangle inequality therefore gives
+\[
+ |\widehat J(x)-J_T(x)|
+ \le \lambda_V\sum_i\sum_{p\in C_i(K)}|\hat v_{ip}-v_{ip}|z_{ip}
+ \le \lambda_V\varepsilon_V\sum_i\sum_{p\in C_i(K)}z_{ip}.
+\]
+Each assigned vehicle occupies exactly one slot and contributes one to the final sum. Each deferred vehicle contributes zero. The sum is at most $N_{\max}$, proving the bound.
+\end{proof}
+Write $\delta=\lambda_V N_{\max}\varepsilon_V$, taking $N_{\max}$ to bound every plan in $F_K$. If $\hat x$ minimizes $\widehat J$ over $F_K$ to additive tolerance $\eta$ and $x_T$ minimizes $J_T$ there, then
+\[
+ J_T(\hat x)\le\widehat J(\hat x)+\delta
+ \le\widehat J(x_T)+\eta+\delta
+ \le J_T(x_T)+\eta+2\delta .
+\]
+Comparison with the full optimum of $J_T$ also requires adding its restriction loss. The experiments set $\lambda_V=0$. They provide no estimate of $\varepsilon_V$.
+
+
+
+
+\section{Ferry benchmark and archived results}
+\label{sec:experiments}
+
+This section reports the completed computational study. The ferry results in this section come from the synthetic benchmark runs reported in the earlier NGFLO preprint \cite{quachpre}. The supplement includes run-level records for the main comparisons. The purpose is therefore to test the internal computational logic of NGFLO, not to claim calibration to a particular vessel or terminal.
+
+\subsection{Implementation and benchmark protocol}
+
+The experiments use Python with SciPy's \texttt{milp} interface to HiGHS for the mixed-integer models and PyTorch for the neural scorer. The ordered-slot ferry model represents two decks in the small-vessel benchmark, lane-specific length and mass capacities, deck mass limits, a transverse-balance envelope, compatibility restrictions, explicit lane slots, no-gap occupancy, and monotone discharge ordering. Slot index $k=0$ is closest to the discharge ramp, and earlier-discharge destinations must not be blocked by later-discharge destinations in the simplified single-ramp representation.
+
+Three synthetic fleet compositions are used: balanced, heavy, and car-dense. Vehicle classes include cars, SUVs, vans, rigid trucks, coaches, and articulated trucks. Vehicle dimensions and masses are perturbed around class-level nominal values. Unless otherwise stated, the reported learning experiments use the small ferry because this permits exact certification of a sufficiently large label set while retaining non-trivial lane and deck choice.
+
+The small-vessel configuration has two decks, eight lanes per deck and fourteen local slots per lane. The experiments proceed in five steps.
+\begin{enumerate}[leftmargin=*]
+    \item certify unrestricted ordered-slot Full-MIP instances;
+    \item train and diagnose neural candidate scorers;
+    \item connect Top-$K$ predictions to the exact reduced MIP and measure the candidate-restriction gap;
+    \item introduce adaptive $K$, pre-solve hardness routing, and full-search fallback;
+    \item embed the architecture in a commitment-aware rolling-horizon environment with stochastic arrivals.
+\end{enumerate}
+
+A solution is treated as numerically feasible when the maximum modeled constraint residual is at most $10^{-8}$, the discharge-inversion count is zero, and no duplicate lane slots occur. For certified static labels, a reported MIP gap not exceeding $10^{-6}$ is treated as gold and a gap between $10^{-6}$ and $10^{-4}$ as a near-certified silver case. These thresholds are project-specific numerical filters rather than universal standards.
+
+\subsection{Exact benchmark certification}
+
+The ordered-slot Full-MIP was first evaluated on $n\in\{20,30,40\}$ with three seeds in each of the balanced, heavy, and car-dense regimes. All 27 runs reached zero reported MIP gap. The certification set was then extended to selected $n=50$ cases. Table~\ref{tab:fullmip-certification} summarizes the main results.
+
+\begin{table}[t]
+\centering
+\caption{Ordered-slot Full-MIP certification. Runtime is the mean over three seeds.}
+\label{tab:fullmip-certification}
+\begin{tabular}{llrrrr}
+\toprule
+Fleet & $n$ & Mean runtime (s) & Mean utilization & Max MIP gap & Max inversions \\
+\midrule
+Balanced & 20 & 0.175 & 0.130 & 0 & 0 \\
+Balanced & 30 & 0.281 & 0.197 & 0 & 0 \\
+Balanced & 40 & 0.511 & 0.267 & 0 & 0 \\
+Balanced & 50 & 7.537 & 0.337 & $5.96\times10^{-5}$ & 0 \\
+Heavy & 20 & 0.147 & 0.170 & 0 & 0 \\
+Heavy & 30 & 0.446 & 0.259 & 0 & 0 \\
+Heavy & 40 & 0.912 & 0.354 & 0 & 0 \\
+Car-dense & 20 & 0.182 & 0.106 & 0 & 0 \\
+Car-dense & 30 & 0.320 & 0.162 & 0 & 0 \\
+Car-dense & 40 & 0.456 & 0.214 & 0 & 0 \\
+Car-dense & 50 & 0.703 & 0.275 & 0 & 0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The table reveals an important source of heterogeneity. Increasing $n$ does not make every instance uniformly difficult. Balanced $n=50$ cases become materially harder, whereas the car-dense cases remain comparatively easy. Heavy $n=50$ pilot runs are also difficult and can remain time-limited. This motivates a state-dependent solver-routing policy rather than unconditional neural restriction.
+
+The certified gold data set used for supervised learning contains 27 instances, 810 vehicle nodes, 432 lane--deck position nodes, 11,248 compatibility edges, and 810 positive reference assignment edges. All included label instances have zero reported MIP gap, zero discharge inversions, and maximum residual below $1.75\times10^{-12}$.
+
+\subsection{Symmetry and label identifiability}
+
+The first neural experiments exposed a structural issue: a single optimal MIP solution is not necessarily a unique lane-level label. To diagnose this, a forced-edge audit was performed on three held-out $n=20$ instances, one from each fleet regime. For each vehicle, the certified position and two alternative compatible positions were forced separately and the MIP re-solved.
+
+Across 60 audited vehicles, 12 had more than one audited position that could be embedded in an exact-optimal solution, and 46 had more than one audited position admitting a solution within 0.1\% of the reference optimum. Because only two alternatives per vehicle were tested, these counts are lower-bound diagnostic evidence rather than an exhaustive characterization of the optimal solution set.
+
+This result explains why exact reference-edge classification is a conservative measure of candidate quality. It also motivates the hierarchical interpretation
+\begin{equation}
+\text{vehicle}
+\;\rightarrow\;
+\text{deck or compact position set}
+\;\rightarrow\;
+\text{exact ordered-slot MIP},
+\end{equation}
+where the exact optimization layer resolves interchangeable or near-interchangeable lanes.
+
+\subsection{Neural candidate scoring}
+
+A class-balanced logistic edge scorer and a compact bipartite graph-context scorer were trained on the certified data. The graph model encodes vehicle nodes and lane--deck position nodes, performs one round of mean message passing, pools a global ferry context, and scores compatible edges with an MLP. Table~\ref{tab:graph-recall} reports held-out Recall@$K$ for the graph scorer.
+
+\begin{table}[t]
+\centering
+\caption{Held-out graph-scorer recall on 270 test vehicles.}
+\label{tab:graph-recall}
+\begin{tabular}{rcc}
+\toprule
+$K$ & Exact-position Recall@$K$ & Deck recall \\
+\midrule
+1  & 0.137 & 0.741 \\
+2  & 0.281 & 0.741 \\
+3  & 0.385 & 0.741 \\
+4  & 0.489 & 0.741 \\
+6  & 0.633 & 0.741 \\
+8  & 0.741 & 0.741 \\
+12 & 0.837 & 1.000 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The moderate exact-position recall is consistent with the symmetry audit. Deck-level identification is substantially easier: the highest-ranked position lies on the reference deck for 200 of 270 vehicles. The first two ranked positions often lie on the same deck, so retaining those two positions gives the same deck recall. At twelve positions every reference deck is represented. The decisive test is therefore not classification accuracy alone but the objective obtained after exact optimization over the retained candidate set.
+
+\subsection{Observed reduced-model objective-gap frontier}
+
+For each held-out instance, only the Top-$K$ neural lane--deck positions for each vehicle were retained, while all slot variables associated with those positions remained available. Assignment variables outside the candidate set were fixed to zero and the resulting reduced MIP was solved exactly or near-exactly. The reported gap is therefore an observed incumbent objective gap relative to the certified Full-MIP optimum. When a reduced solve terminates with a nonzero solver gap, this observed quantity is an upper bound on the exact candidate-restriction gap $\Delta_{\mathrm{cand}}$ defined in Section~5. Nine held-out instances ($n=20,30,40$ across the three fleet regimes) were evaluated for $K\in\{2,4,6,8,12\}$.
+
+\begin{table}[t]
+\centering
+\caption{Observed reduced-model objective-gap frontier over nine held-out instances.}
+\label{tab:candidate-frontier}
+\begin{tabular}{rrrrr}
+\toprule
+$K$ & Variables retained & Median gap (\%) & Mean gap (\%) & Mean deferrals \\
+\midrule
+2  & 14.4\% & 4711.35 & 8238.87 & 3.44 \\
+4  & 28.9\% & 12.77   & 1256.21 & 0.56 \\
+6  & 43.3\% & 5.49    & 5.78    & 0 \\
+8  & 57.7\% & 2.45    & 2.76    & 0 \\
+12 & 78.9\% & 0.71    & 0.85    & 0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The extreme gaps for $K=2$ and $K=4$ are caused by expensive deferrals after useful placements have been pruned; they are not solver instabilities. The practically informative region begins at $K=6$. At $K=6$, 56.7\% of assignment variables are removed and every held-out instance still loads all vehicles, although the median objective gap is 5.49\%. At $K=8$, the median gap falls to 2.45\% while 42.3\% of assignment variables are fixed to zero. At $K=12$, the median gap is 0.71\%, but compression is correspondingly smaller.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.72\linewidth]{Figure_candidate_gap.png}
+\caption{Median observed reduced-model objective gap relative to the certified Full-MIP reference as a function of Top-$K$ candidate size.}
+\label{fig:candidate-gap}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.72\linewidth]{Figure_variable_retention.png}
+\caption{Mean proportion of assignment variables retained by the reduced MIP.}
+\label{fig:variable-retention}
+\end{figure}
+
+These results support adaptive expansion rather than a single globally fixed $K$.
+
+\subsection{Adaptive restriction and hardness routing}
+
+The static adaptive policy starts at $K=6$, expands to $K=8$, and then to $K=12$ when the reduced solution exhibits deferral or candidate-boundary pressure. Because deferral variables preserve formal feasibility, infeasibility alone is not an adequate trigger.
+
+A lightweight pre-solve hardness classifier was then trained on 48 synthetic instances spanning $n=20,30,40,50$, three fleet regimes, and four seeds. An instance is labeled hard when a one-second Full-MIP diagnostic run either fails to reach a MIP gap of $10^{-4}$ or consumes at least 90\% of the diagnostic budget. Seed 33 is held out. The classifier uses only pre-solve state features such as manifest size, total length and mass pressure, vehicle dimensions, compatibility density, and compatible-deck counts.
+
+On 12 held-out states the classifier achieves 91.7\% accuracy, 95.0\% balanced accuracy, 100\% hard-state recall, 66.7\% hard-state precision, and ROC-AUC 0.95. Because the held-out set contains only 12 instances and two hard positives, these classification metrics are diagnostic rather than definitive generalization estimates. The main positive coefficients are associated with vehicle count, total length pressure, mass pressure, and maximum vehicle height.
+
+For the held-out $n=50$ cases, the router assigns balanced and heavy states to NGFLO and the car-dense state directly to Full-MIP. The balanced case terminates at $K=8$, loads all 50 vehicles in 0.354~s, and has a 3.54\% objective gap relative to the certified Full-MIP solution, which required 3.56~s in the corresponding rerun. The car-dense case is correctly routed to Full-MIP, avoiding an unnecessary neural restriction. The heavy case expands to $K=12$ and remains a stress state.
+
+\subsection{Full-search fallback}
+
+When adaptive restriction reaches its terminal candidate size and still shows deferral or search pressure, the full candidate set is restored. The current SciPy interface does not expose a MIP-start vector, so the implementation does not claim a true solver warm start. Instead, a feasible NGFLO incumbent with objective $J_{\mathrm{NG}}$ is used as the safe cutoff
+\begin{equation}
+c^{\top}x\le J_{\mathrm{NG}}.
+\end{equation}
+Since the incumbent itself satisfies the inequality, this cannot remove all known feasible solutions.
+
+In the heavy $n=50$ stress case, restoring the full variable set leaves the same two deferrals but tightens the reported full-search MIP gap to approximately 0.001\%, compared with 5.21\% in a separate five-second unrestricted reference run. This shows that the deferrals are not automatically attributable to neural pruning and may be induced by the current synthetic capacity configuration.
+
+\subsection{Commitment-aware stochastic rolling horizon}
+
+The dynamic model uses a commitment state. Once a vehicle is committed, its lane--deck assignment becomes fixed; only newly arrived or still-uncommitted vehicles are optimized against residual lane length, lane mass, deck mass, and transverse-balance capacity. Commitment occurs as a ramp-side prefix of each occupied lane, preventing physically inconsistent holes. Cancellations affect only uncommitted vehicles.
+
+The completed replicated dynamic experiment uses Poisson arrivals at three intensity multipliers, 0.6, 1.0, and 1.4, three fleet compositions, and seeds 101, 202, and 303. Each controller uses the same initial seed in each design cell, giving 54 episodes and 27 paired comparisons. In the ordinary driver, cancellations consume draws according to the current waiting set before the next arrival count is drawn. Matching the seed alone therefore guarantees a common exogenous path only while draw consumption stays synchronized.
+
+Across all 54 final committed plans, the maximum capacity violation is zero, the discharge-inversion count is zero, the duplicate-slot count is zero, and the transverse-balance violation is zero. More importantly, NGFLO matches Full-MIP exactly in final loaded count, final deferral count, and cumulative waiting on all 27 paired paths.
+
+\begin{table}[t]
+\centering
+\caption{Commitment-aware dynamic results averaged over three seeds per cell.}
+\label{tab:dynamic-results}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{llrrrrrrr}
+\toprule
+Intensity & Fleet & Full loaded & NG loaded & Full defer & NG defer & Full wait & NG wait & Runtime change \\
+\midrule
+Low & Balanced & 19.33 & 19.33 & 0.00 & 0.00 & 0.00 & 0.00 & $-0.65\%$ \\
+Low & Heavy & 19.00 & 19.00 & 0.00 & 0.00 & 0.33 & 0.33 & $+0.99\%$ \\
+Low & Car-dense & 19.33 & 19.33 & 0.00 & 0.00 & 0.00 & 0.00 & $+0.06\%$ \\
+Medium & Balanced & 33.33 & 33.33 & 0.67 & 0.67 & 1.33 & 1.33 & $-0.17\%$ \\
+Medium & Heavy & 33.00 & 33.00 & 0.33 & 0.33 & 3.33 & 3.33 & $+0.09\%$ \\
+Medium & Car-dense & 34.00 & 34.00 & 0.00 & 0.00 & 0.33 & 0.33 & $+0.24\%$ \\
+High & Balanced & 47.00 & 47.00 & 0.33 & 0.33 & 2.67 & 2.67 & $+0.54\%$ \\
+High & Heavy & 42.00 & 42.00 & 0.67 & 0.67 & 6.00 & 6.00 & $-0.20\%$ \\
+High & Car-dense & 47.33 & 47.33 & 0.00 & 0.00 & 2.67 & 2.67 & $+2.08\%$ \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.86\linewidth]{Figure_dynamic_runtime_comparison.png}
+\caption{Mean commitment-aware rolling-horizon runtime by arrival intensity and fleet regime.}
+\label{fig:dynamic-runtime}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.86\linewidth]{Figure_dynamic_loaded_comparison.png}
+\caption{Mean final loaded vehicles under paired stochastic arrival paths. The overlapping curves reflect the observed equality of final loaded counts.}
+\label{fig:dynamic-loaded}
+\end{figure}
+
+The driver times the call to \texttt{milp} and sums these times over solver stages. Graph construction, model assembly, classifier evaluation, scoring and commitment updates fall outside the timer. All dynamic runtime entries and figures use this solver-call measure. The runtime differences in Table~\ref{tab:dynamic-results} are small. This is structurally informative: physical commitment continuously removes vehicles from the active decision set, so even high total arrivals do not necessarily imply a difficult residual MIP. The strong static $n=50$ acceleration should therefore not be transferred automatically to ordinary commitment-aware dynamic states.
+
+\subsection{Delayed-commitment hard-residual stress}
+
+To create genuinely difficult dynamic residual states, the final stress experiment delays physical commitment during the first two epochs and raises Poisson arrival intensity to 1.6 times the base rate. Arrival and cancellation random-number streams are separated to guarantee paired exogenous paths. The stress comparison uses seeds 101, 202, and 303 and a longer Full-MIP reference allowance of 2.5~s per epoch; NGFLO retains its actual state-dependent stopping rule. The controllers have different stopping rules and time allowances. The measured savings therefore describe these particular controller configurations.
+
+\begin{table}[t]
+\centering
+\caption{Replicated hard-residual stress results. Runtime saving is positive when NGFLO is faster; mean saving is the arithmetic mean of the paired seed-level percentage savings.}
+\label{tab:stress-results}
+\begin{tabular}{lrrrrrr}
+\toprule
+Fleet & Full loaded & NG loaded & Full defer & NG defer & Mean saving & Median saving \\
+\midrule
+Balanced & 55.67 & 55.67 & 0.00 & 0.00 & 35.5\% & 31.1\% \\
+Heavy & 52.00 & 52.00 & 3.67 & 3.67 & 19.1\% & $-0.3\%$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+On balanced seeds 101, 202 and 303, the differences in solver-call time (Full-MIP minus NGFLO) were 2.899, 0.015 and 0.621 seconds, respectively. These are the maximum additional net overheads the guided controller could incur on the corresponding episode before losing its measured time advantage. Seed 202 never activated the adaptive route, so its small difference reflects two executions of the unrestricted solver. Across all three balanced stress paths, NGFLO matches Full-MIP in final loaded vehicles and deferrals and is faster on all three seeds. The mean of the three paired seed-level runtime savings is 35.5\%, with a median saving of 31.1\%; the corresponding mean runtimes are 2.177~s for Full-MIP and 0.999~s for NGFLO. Mean cumulative waiting also decreases slightly, from 138.7 to 135.7 vehicle-epoch units.
+
+The heavy regime is less stable. Loading and deferral outcomes again match on all three paths, but runtime savings vary from $-4.0\%$ to 61.7\%, yielding a positive mean but a median near zero. Mean waiting is slightly worse under NGFLO. The hardness router activates adaptive NGFLO on an average of 1.33 of four epochs in the heavy stress paths, compared with one epoch in the balanced paths; maximum predicted hardness reaches 0.998 in the heavy regime.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.78\linewidth]{Figure_stress_runtime_savings.png}
+\caption{Paired runtime saving in the delayed-commitment hard-residual stress experiment.}
+\label{fig:stress-runtime}
+\end{figure}
+
+The stress results support a state-dependent interpretation: neural restriction can materially accelerate balanced hard-residual states while preserving exact modeled feasibility and final loading quality, whereas heavy-vehicle states remain the main fallback regime.
+
+\subsection{Synthesis of computational evidence}
+
+The completed experiments answer the research questions as follows.
+
+\paragraph{RQ1: search-space reduction and solution quality.}
+Aggressive candidate restriction can induce expensive deferrals, but the $K=6$--$12$ range yields a clear quality--compression frontier. At $K=8$, 42.3\% of assignment variables are removed with a median observed reduced-model objective gap of 2.45\%; at $K=12$, the median observed gap falls below 1\%.
+
+\paragraph{RQ2: computational acceleration.}
+Speedup is state-dependent. Ordinary commitment-aware rolling-horizon states are often easy, so NGFLO and Full-MIP have similar runtimes. In deliberately hard balanced residual states, however, the mean paired percentage reduction in solver-call time is 35.5\% across three seeds while preserving final loading and deferral outcomes.
+
+\paragraph{RQ3: hard-constraint preservation.}
+The exact reduced MIP, adaptive expansion, and full-search fallback preserve the modeled constraints. Across the completed dynamic experiments, accepted final plans exhibit zero reported capacity violation, zero discharge inversions, zero duplicate slots, and zero transverse-balance violation.
+
+\paragraph{RQ4: stochastic and distributional robustness.}
+Across 27 paired commitment-aware stochastic paths covering low, medium, and high arrival intensities and three fleet compositions, NGFLO exactly matches Full-MIP in final loaded count, deferral count, and cumulative waiting. Heavy-vehicle hard states remain the principal computational weakness and require conservative fallback logic.
+
+No inferential significance tests are reported for the hard-residual stress experiment because only three seeds are available per fleet regime. The corresponding results are therefore interpreted descriptively. The full code, random seeds, raw tables, and generated figures are retained as reproducibility artifacts.
+
+\section{Outbound-door assignment experiment}
+We test candidate restriction on shipments competing for four outbound doors. Capacity represents the handling work available during a dispatch window. We omit inbound synchronization, truck sequencing and vessel constraints so that every restricted objective can be compared with the exact unrestricted optimum.
+
+\paragraph{Design.} Each seed generates three successive windows. In each window six shipments arrive. Preferred door $r_i\in\{0,1,2,3\}$, workload $a_i\in\{1,2,3\}$ and priority $w_i\in\{1,2,3\}$ are drawn independently and uniformly for each arrival. Each door receives an independent uniform capacity in $\{2,3,4\}$ per window. Assignment to door $p$ costs $1+a_i|p-r_i|$. Deferral costs $12+3w_i+4u_i$, where $u_i$ counts windows already waited. A deferred shipment carries over and ages one window. The experiment measures current-window cost and applies the same deferral penalty in the last window.
+
+\paragraph{Reference states and rankings.} At shipment $i$ with remaining capacities $b$, the exact recursion takes the minimum of deferring at cost $h_i+V_{i+1}(b)$ and assigning to a door with $b_p\ge a_i$ at cost $c_{ip}+V_{i+1}(b-a_i e_p)$. The terminal value is zero. The unrestricted optimum determines the next waiting set and supplies the labels for training. The code breaks objective ties lexicographically. Both rankings face identical loads and capacities at each test state.
+
+The direct baseline ranks eligible doors by handling cost. The learned scorer uses eight features: placement cost, workload, priority, age, door capacity, residual capacity after assignment, preferred-door demand relative to capacity, and distance from the preferred door. A network with one 12-unit hyperbolic-tangent hidden layer learns the reference assignments by binary cross-entropy on 40 training seeds (0--39). Full-batch gradient descent uses 500 updates, step size 0.3 and initialization seed 72. Rankings break ties by ascending door index. Thirty distinct test seeds (100--129) give 90 held-out states. For each state and each $K$ the recursion solves the assignment again using the shortlisted doors. As an implementation check, direct enumeration of feasible assignments in the first window of seeds 100, 101 and 102 independently gave unrestricted objectives of 13, 13 and 30, matching the recursion.
+
+\begin{table}[htbp]\centering
+\caption{Outbound-door results on 90 shared states from 30 paths. A hit matches the unrestricted objective, allowing alternative optimal assignments. The mean gap averages $100(J_K^\star/J^\star-1)$ across states.}
+\begin{tabular}{rrrrr}\toprule
+&\multicolumn{2}{c}{Objective hits (of 90)}&\multicolumn{2}{c}{Mean gap (\%)}\\
+$K$ & Direct cost & Learned & Direct cost & Learned\\\midrule
+1 & 7 & 6 & 92.18 & 94.88\\
+2 & 43 & 54 & 23.91 & 17.65\\
+3 & 78 & 78 & 2.83 & 2.83\\
+4 & 90 & 90 & 0.00 & 0.00\\\bottomrule
+\end{tabular}\end{table}
+
+At $K=2$, learning recovered eleven additional optimal objective values in aggregate and lowered the mean gap by 6.26 percentage points. At $K=1$ the direct rule performed slightly better. At $K=3$ the aggregate results coincided. Widening the cost-ranked shortlist from two to three doors lowered its mean gap by 21.08 percentage points. Shortlist width therefore deserves attention alongside scoring accuracy. Each path contributes three related states. The comparison estimates single-decision ranking loss on reference trajectories. Waiting under independent closed-loop door policies and total decision latency remain open questions.
+
+\section{Operational implications and conclusion}
+\label{sec:conclusion}
+
+\subsection{Operational interpretation}
+
+The computational evidence suggests that the appropriate role of learning in vehicle-ferry loading is not to replace the exact optimizer. Instead, learning should determine \emph{where} and \emph{when} exact optimization should search aggressively. This separation is particularly important in maritime loading, where a fast but infeasible recommendation is not operationally useful.
+
+The final NGFLO architecture can be summarized as
+\begin{equation}
+\begin{aligned}
+\text{state}
+&\;\rightarrow\;
+\text{hardness routing}
+\;\rightarrow\;
+\text{neural candidate scoring}\\
+&\;\rightarrow\;
+\text{adaptive reduced MIP}
+\;\rightarrow\;
+\text{full-search fallback if required}.
+\end{aligned}
+\end{equation}
+In a rolling-horizon setting, this optimization acts only on the uncommitted residual state, while lane-prefix commitments are preserved across epochs.
+
+Three operational lessons follow. First, candidate size should be adaptive. The experiments show that $K=2$ and $K=4$ can remove essential placements, whereas $K=6$--$12$ provides a usable quality--compression range. Second, solver routing matters because some apparently large manifests are easy for Full-MIP, especially car-dense states, while balanced or heavy states with similar vehicle counts can be much harder. Third, a fallback mechanism is essential. Heavy-vehicle residual states can erase the neural speed advantage even when final loading quality is preserved.
+
+\subsection{Relation to the theoretical results}
+
+The computational study is consistent with the theory developed in Section~5. Feasibility preservation follows directly from solving the reduced problem with the original hard constraints. The monotonicity of candidate sets motivates the adaptive $K$ sequence. The candidate-restriction experiments provide an empirical counterpart to $\Delta_{\mathrm{cand}}$: increasing $K$ systematically reduces the observed restriction gap. The fallback mechanism operationalizes the completeness result by restoring the full candidate set when reduced search becomes unreliable.
+
+The experiments also clarify the interpretation of exact-support recall. Because multiple lane-level assignments can belong to exact or near-optimal solutions, moderate recall of a single reference assignment does not imply equivalent loss in optimization quality. The optimizer can recover alternative assignments from the retained candidate set. This is why downstream candidate gap is a more meaningful deployment metric than edge-classification accuracy alone.
+
+\subsection{Limitations}
+
+The ferry study compares controllers over episodes. The door study isolates ranking loss on states visited by an unrestricted controller. Both use small synthetic terminals. The door scorer was trained separately, and transfer of learned weights across settings remains untested.
+
+First, all experiments are synthetic. Ferry dimensions, vehicle mixtures, arrival processes, and penalty parameters are designed to create controlled computational regimes rather than reproduce a named operator's data. The study therefore demonstrates algorithmic behavior, not empirical performance at a specific terminal.
+
+Second, the ordered-slot model is a simplified single-ramp representation. It captures lane capacity, deck mass, a transverse-balance surrogate, and monotone discharge order, but it does not yet represent a complete ramp network, continuous longitudinal coordinates, axle-load limits, ballast or hydrostatic calculations, dangerous-goods separation, fire zones, or operator-specific deck geometry.
+
+Third, the current neural scorer is trained on a relatively small certified data set. The forced-edge audit shows that lane labels are non-identifiable in many states, and the heavy regime remains difficult. Larger solution-set-aware data, hierarchical deck/lane labels, or loss functions based on downstream optimization regret may improve the scorer.
+
+Fourth, the hardness router is trained on synthetic diagnostic labels and should not be interpreted as universally calibrated. In deployment it would need re-estimation using the target solver, vessel class, hardware, and operational time budget.
+
+Fifth, the dynamic study uses a discrete commitment rule. Real terminals may commit vehicles according to gate status, staging-area location, ramp access, or physical loading progress. Those mechanisms should enter a field-calibrated state transition model.
+
+\subsection{Conclusion}
+For outbound doors, a two-door learned shortlist recovered 54 of 90 optima. A direct cost ranking reached 78 optima by admitting a third door. For the ferry benchmark, candidate rankings matter most when several vehicles still compete for the same residual lane capacity. On the nine static test manifests, increasing $K$ from eight to twelve lowered the median objective gap from 2.45\% to 0.71\%, at the cost of retaining another 21.2 percentage points of the assignment variables. In ordinary dynamic operation both controllers produced the same loading, deferral and waiting counts on all 27 comparisons. Delaying commitment exposed larger differences in solver time, particularly on two of the balanced-fleet seeds. Heavy fleets showed mixed time differences and a small increase in mean waiting. A field evaluation would need to measure the entire decision cycle on the target hardware, check the vessel's physical loading rules, and test on independently collected manifests.
+
+\section*{Acknowledgements}
+The author acknowledges Professor Xiang Song's collaboration on the published FIFO-batch study \cite{quachsong}, which informed the distinction between selecting a yard release and assigning its receiving resource. This formulation also draws on the author's published studies of stochastic resource allocation and intermodal capacity under disruption \cite{quacharray,quachannals}. An earlier version of the ferry component circulated as an SSRN preprint in connection with the submission to \emph{Results in Applied Mathematics} \cite{quachpre}. That preprint introduced NGFLO and reported the ferry experiments reused here. The general terminal formulation and outbound-door comparison were developed for this version.
+
+\section*{Funding}
+This research received no specific grant from any funding agency in the public, commercial, or not-for-profit sectors.
+
+\section*{Data Availability}
+The manuscript source, archived ferry records, verification script, and outbound-door experiment and results are in the \texttt{terminal-assignment} directory of \url{https://github.com/namanh95/Ferry_Loading_Problem}. The door script regenerates its data and trains its scorer from the specified seeds. The ferry script recalculates summaries from archived runs.
+
+\section*{Declaration of Competing Interests}
+The author declares that there are no known competing financial interests or personal relationships that could have appeared to influence the work reported in this paper.
+
+\section*{Declaration of Generative AI and AI-Assisted Technologies in the Writing Process}
+OpenAI tools assisted with manuscript drafting and editing, implementation of the outbound-door benchmark, and numerical verification. Responsibility for the submitted work rests with the author.
+
+\begin{thebibliography}{99}
+
+\bibitem{ovstebo2011stowage}
+B.~O. {\O}vsteb{\o}, L.~M. Hvattum, K. Fagerholt,
+``Optimization of stowage plans for RoRo ships,''
+\emph{Computers \& Operations Research}, vol.~38, no.~10, pp.~1425--1434, 2011.
+doi:10.1016/j.cor.2011.01.004.
+
+\bibitem{ovstebo2011routing}
+B.~O. {\O}vsteb{\o}, L.~M. Hvattum, K. Fagerholt,
+``Routing and scheduling of RoRo ships with stowage constraints,''
+\emph{Transportation Research Part C: Emerging Technologies},
+vol.~19, no.~6, pp.~1225--1242, 2011.
+doi:10.1016/j.trc.2011.02.001.
+
+\bibitem{puisa2021}
+R. Puisa,
+``Optimal stowage on Ro-Ro decks for efficiency and safety,''
+\emph{Journal of Marine Engineering \& Technology},
+vol.~20, no.~1, pp.~17--33, 2021.
+doi:10.1080/20464177.2018.1516942.
+
+\bibitem{parvasi2022}
+S.~P. Parvasi, A.~R. Main, D. Pacino,
+``RoRo ships stowage planning: Using a novel MIP model and stability constraints,''
+in \emph{2022 8th International Conference on Control, Decision and Information Technologies (CoDIT)},
+2022.
+doi:10.1109/CoDIT55151.2022.9804029.
+
+\bibitem{bortfeldt2013}
+A. Bortfeldt, G. W{\"a}scher,
+``Constraints in container loading---A state-of-the-art review,''
+\emph{European Journal of Operational Research},
+vol.~229, no.~1, pp.~1--20, 2013.
+doi:10.1016/j.ejor.2012.12.006.
+
+\bibitem{iori2007}
+M. Iori, J.-J. Salazar-Gonz{\'a}lez, D. Vigo,
+``An exact approach for the vehicle routing problem with two-dimensional loading constraints,''
+\emph{Transportation Science},
+vol.~41, no.~2, pp.~253--264, 2007.
+
+\bibitem{gendreau2008}
+M. Gendreau, M. Iori, G. Laporte, S. Martello,
+``A tabu search heuristic for the vehicle routing problem with two-dimensional loading constraints,''
+\emph{Networks},
+vol.~51, no.~1, pp.~4--18, 2008.
+
+\bibitem{fuellerer2009}
+G. Fuellerer, K.~F. Doerner, R.~F. Hartl, M. Iori,
+``Ant colony optimization for the two-dimensional loading vehicle routing problem,''
+\emph{Computers \& Operations Research},
+vol.~36, no.~3, pp.~655--673, 2009.
+doi:10.1016/j.cor.2007.10.021.
+
+\bibitem{pillac2013}
+V. Pillac, M. Gendreau, C. Gu{\'e}ret, A.~L. Medaglia,
+``A review of dynamic vehicle routing problems,''
+\emph{European Journal of Operational Research},
+vol.~225, no.~1, pp.~1--11, 2013.
+doi:10.1016/j.ejor.2012.08.015.
+
+\bibitem{ritzinger2016}
+U. Ritzinger, J. Puchinger, R.~F. Hartl,
+``A survey on dynamic and stochastic vehicle routing problems,''
+\emph{International Journal of Production Research},
+vol.~54, no.~1, pp.~215--231, 2016.
+
+\bibitem{joelau2020}
+W. Joe, H.~C. Lau,
+``Deep reinforcement learning approach to solve dynamic vehicle routing problem with stochastic customers,''
+\emph{Proceedings of the International Conference on Automated Planning and Scheduling},
+vol.~30, pp.~394--402, 2020.
+doi:10.1609/icaps.v30i1.6685.
+
+\bibitem{ha2017}
+C.~T. Ha, T.~T. Nguyen, L.~T. Bui, R. Wang,
+``An online packing heuristic for the three-dimensional container loading problem in dynamic environments and the Physical Internet,''
+in \emph{Applications of Evolutionary Computation},
+Springer, 2017.
+doi:10.1007/978-3-319-55792-2\_10.
+
+\bibitem{vinyals2015}
+O. Vinyals, M. Fortunato, N. Jaitly,
+``Pointer networks,''
+in \emph{Advances in Neural Information Processing Systems},
+vol.~28, 2015.
+
+\bibitem{bello2016}
+I. Bello, H. Pham, Q.~V. Le, M. Norouzi, S. Bengio,
+``Neural combinatorial optimization with reinforcement learning,''
+\emph{International Conference on Learning Representations (ICLR), Workshop Track}, 2017. \url{https://openreview.net/forum?id=Bk9mxlSFx}.
+
+\bibitem{khalil2017}
+E.~B. Khalil, H. Dai, Y. Zhang, B. Dilkina, L. Song,
+``Learning combinatorial optimization algorithms over graphs,''
+in \emph{Advances in Neural Information Processing Systems},
+vol.~30, 2017.
+
+\bibitem{nazari2018}
+M. Nazari, A. Oroojlooy, L. Snyder, M. Tak{\'a}{\v c},
+``Reinforcement learning for solving the vehicle routing problem,''
+in \emph{Advances in Neural Information Processing Systems},
+vol.~31, 2018.
+
+\bibitem{kool2019}
+W. Kool, H. van Hoof, M. Welling,
+``Attention, learn to solve routing problems!''
+in \emph{International Conference on Learning Representations (ICLR)},
+2019.
+
+\bibitem{cappart2021}
+Q. Cappart, D. Ch{\'e}telat, E.~B. Khalil, A. Lodi, C. Morris, P. Veli{\v c}kovi{\'c},
+``Combinatorial optimization and reasoning with graph neural networks,''
+in \emph{Proceedings of the Thirtieth International Joint Conference on Artificial Intelligence (IJCAI)},
+2021.
+doi:10.24963/IJCAI.2021/595.
+
+\bibitem{lodi2017}
+A. Lodi, G. Zarpellon,
+``On learning and branching: A survey,''
+\emph{TOP},
+vol.~25, pp.~207--236, 2017.
+
+\bibitem{gasse2019}
+M. Gasse, D. Ch{\'e}telat, N. Ferroni, L. Charlin, A. Lodi,
+``Exact combinatorial optimization with graph convolutional neural networks,''
+in \emph{Advances in Neural Information Processing Systems},
+vol.~32, pp.~15554--15566, 2019.
+
+\bibitem{bengio2021}
+Y. Bengio, A. Lodi, A. Prouvost,
+``Machine learning for combinatorial optimization: A methodological tour d'horizon,''
+\emph{European Journal of Operational Research},
+vol.~290, no.~2, pp.~405--421, 2021.
+doi:10.1016/j.ejor.2020.07.063.
+
+
+\bibitem{zhao2021}
+H. Zhao, Q. She, C. Zhu, Y. Yang, K. Xu,
+``Online 3D bin packing with constrained deep reinforcement learning,''
+\emph{Proceedings of the AAAI Conference on Artificial Intelligence},
+vol.~35, no.~1, pp.~741--749, 2021.
+doi:10.1609/aaai.v35i1.16155.
+
+\bibitem{song2023}
+S. Song, S. Yang, R. Song, S. Chu, Y. Li, W. Zhang,
+``Towards online 3D bin packing: Learning synergies between packing and unpacking via DRL,''
+in \emph{Proceedings of the 6th Conference on Robot Learning},
+Proceedings of Machine Learning Research, vol.~205, pp.~1136--1145, 2023.
+
+\bibitem{soeffker2024}
+N. Soeffker, M.~W. Ulmer, D.~C. Mattfeld,
+``Balancing resources for dynamic vehicle routing with stochastic customer requests,''
+\emph{OR Spectrum},
+vol.~46, pp.~331--373, 2024.
+doi:10.1007/s00291-024-00747-1.
+
+\bibitem{andersen2024}
+T. Andersen, S. Belward, M. Sankupellay, T. Myers, et al.,
+``Reoptimisation strategies for dynamic vehicle routing problems with proximity-dependent nodes,''
+\emph{TOP},
+vol.~32, pp.~1--21, 2024.
+doi:10.1007/s11750-023-00656-6.
+
+\bibitem{labassi2022}
+A.~G. Labassi, D. Ch{\'e}telat, A. Lodi,
+``Learning to compare nodes in branch and bound with graph neural networks,''
+in \emph{Advances in Neural Information Processing Systems},
+vol.~35, 2022.
+
+\bibitem{paulus2023}
+M. Paulus, A. Krause,
+``Learning to dive in branch and bound,''
+in \emph{Advances in Neural Information Processing Systems},
+vol.~36, 2023.
+
+\bibitem{balcan2022}
+M.-F. Balcan, S. Prasad, T. Sandholm, E. Vitercik,
+``Structural analysis of branch-and-cut and the learnability of Gomory mixed integer cuts,''
+in \emph{Advances in Neural Information Processing Systems},
+vol.~35, 2022.
+
+\bibitem{qian2024}
+C. Qian, D. Ch{\'e}telat, C. Morris,
+``Exploring the power of graph neural networks in solving linear optimization problems,''
+in \emph{Proceedings of the 27th International Conference on Artificial Intelligence and Statistics},
+Proceedings of Machine Learning Research, vol.~238, pp.~1432--1440, 2024.
+
+\bibitem{bayliss2021queue}
+C. Bayliss, C. S. M. Currie, J. A. Bennell, A. Martinez-Sykora,
+``Queue-constrained packing: A vehicle ferry case study,''
+\emph{European Journal of Operational Research},
+vol.~289, no.~2, pp.~727--741, 2021.
+doi:10.1016/j.ejor.2020.07.027.
+
+\bibitem{main2023dynamic}
+A. R. Main, F. Rodrigues, D. Pacino,
+``The Dynamic RORO Stowage Planning Problem,''
+in \emph{Computational Logistics: 14th International Conference, ICCL 2023},
+pp.~122--138, 2023.
+doi:10.1007/978-3-031-43612-3\_7.
+
+\bibitem{heinold2026voi}
+A. Heinold, T. Marquardt, C. Cleophas, F. Meisel,
+``The value of information in stochastic-dynamic RoRo ship cargo handling,''
+\emph{European Journal of Operational Research}, advance online publication, 2026.
+doi:10.1016/j.ejor.2026.05.007.
+
+\bibitem{automotive2025}
+L. Zhen, J. Wu, S. Wang, S. Li, M. Wang,
+``Optimizing automotive maritime transportation in Ro-Ro and container shipping,''
+\emph{Transportation Research Part B: Methodological},
+vol.~194, Art.~103175, 2025.
+doi:10.1016/j.trb.2025.103175.
+
+\bibitem{wang2025roro}
+Y. Wang, J. Liu, Y. Liu, J. Wang, Z. Di,
+``Optimizing multi-type demand-driven Ro-Ro fleet scheduling in high-density maritime corridors,''
+\emph{Regional Studies in Marine Science},
+vol.~89, Art.~104369, 2025.
+doi:10.1016/j.rsma.2025.104369.
+
+
+\bibitem{boysen2010} N. Boysen and M. Fliedner, Cross dock scheduling: Classification, literature review and research agenda. \emph{Omega} 38 (2010), 413--422.
+\bibitem{quacharray} N. A. Quach, Optimality-induced stabilization in stochastic networked resource allocation systems. \emph{Array} 30 (2026), 100868. \url{https://doi.org/10.1016/j.array.2026.100868}.
+\bibitem{quachannals} N. A. Quach, Endogenous stabilization of maritime intermodal networks under disruption dynamics: a capacity-geometry framework. \emph{Annals of Operations Research} (2026). \url{https://doi.org/10.1007/s10479-026-07425-1}.
+\bibitem{quachsong} N. A. Quach and X. Song, Endogenous FIFO-batch control for dynamic yard-to-ferry loading: A deterministic two-stage receding-horizon rollout. \emph{Mathematics} 14 (2026), 3342. \url{https://doi.org/10.3390/math14183342}.
+\bibitem{quachpre} N. A. Quach, A neural-guided optimization framework for large-scale dynamic vehicle-ferry loading. SSRN preprint (2026). \url{https://doi.org/10.2139/ssrn.7289248}.
+\end{thebibliography}
+
+\end{document}
