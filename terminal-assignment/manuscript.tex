@@ -22,7 +22,7 @@
 \newtheorem{definition}{Definition}
 
 
-\title{Candidate Restriction for Dynamic Freight Terminal Assignment}
+\title{Neural-Guided Optimization for Dynamic Assignment at Freight Terminals}
 \author{Nam Anh Quach}
 \date{}
 
@@ -32,20 +32,20 @@
 
 
 \begin{abstract}
-Freight terminals repeatedly assign waiting loads to a limited set of eligible resources. A short list can simplify each solve, but several loads may compete for the same attractive position. We study this trade-off in two synthetic applications: vehicle placement on ferry lanes and shipment assignment to outbound doors. A common model identifies when a shortlist retains a full-model optimum and separates pruning loss from solver termination. In nine held-out ferry manifests, retaining eight positions per vehicle leaves 57.7\% of assignment variables available and yields a median objective gap of 2.45\%. Across 27 ordinary dynamic comparisons the ferry controllers agree on loading, deferrals and waiting. In a new outbound-door experiment, retaining two doors per shipment recovers the optimum in 54 of 90 states with a learned ranking and 43 with a handling-cost ranking. With three doors both rankings recover 78 optima. The results show where learning improves on direct cost and where widening the shortlist matters more.
+When several loads compete for the same lane or dispatch door, a resource that looks attractive for one load may be more valuable to another. We study how neural networks can guide a terminal optimizer by ranking the resources it should consider for each load. A bipartite graph network scores vehicle--lane pairs for a ferry loading model. A feedforward network scores shipment--door pairs for an outbound freight terminal. Both optimizers enforce their respective capacity and assignment constraints after screening. In nine held-out synthetic ferry manifests, retaining eight positions per vehicle leaves 57.7\% of assignment variables available and gives a median objective gap of 2.45\%. Across 27 ordinary dynamic comparisons, the two ferry controllers agree on loading, deferrals and waiting. In 90 synthetic outbound-door states, a two-door shortlist recovers the unrestricted optimum in 54 states with neural ranking and 43 with direct handling-cost ranking. At three doors both recover 78 optima. The value of neural guidance thus depends on how tightly the operator limits the search and on the alternatives available to competing loads.
 
 \end{abstract}
 
-\noindent\textbf{Keywords:} freight terminals, dynamic assignment, candidate restriction, neural ranking, mixed-integer optimization.
+\noindent\textbf{Keywords:} freight transportation, neural combinatorial optimization, terminal operations, dynamic assignment, candidate restriction.
 
 \section{Introduction}
 At a freight terminal, a decision that looks inexpensive for one shipment can consume the only practical resource for another. A vehicle placed in a ferry lane uses length, mass allowance and an ordered position. A shipment directed to an outbound door consumes handling capacity before the departure window closes. Both operators can defer a load, but waiting carries a cost. How many alternatives should the optimizer retain for each load when it revises the current allocation?
 
 The applications differ in their physical rules. Ro-Ro stowage must preserve vessel and discharge constraints \cite{ovstebo2011stowage,puisa2021}. Dock scheduling couples access to doors with the timing of transfers and dispatch \cite{boysen2010}. We isolate one decision common to both: screening eligible load--resource pairs before optimizing a joint assignment.
 
-In parallel, neural combinatorial optimization has developed rapidly. Pointer networks demonstrated that neural architectures can learn variable-length combinatorial mappings \cite{vinyals2015}. Reinforcement-learning approaches subsequently learned constructive policies for routing and graph optimization problems \cite{bello2016,khalil2017,nazari2018}. Attention-based models further improved the quality and transferability of learned routing heuristics \cite{kool2019}. More recent work has emphasized graph neural networks (GNNs) as a natural representation for combinatorial problems because they encode relational structure and permutation invariance \cite{cappart2021}.
+Neural combinatorial optimization offers several ways to use examples of good decisions. Pointer and attention models have learned to construct routes \cite{vinyals2015,kool2019}, and reinforcement learning has been applied to routing and other discrete decisions \cite{bello2016,khalil2017,nazari2018}. Terminal assignment poses a different prediction question: which alternatives should survive long enough for an optimizer to evaluate them jointly? A graph representation is useful for this purpose because it identifies the vehicles competing for each lane \cite{cappart2021}. In a small dispatch terminal, the workload competing for a particular door can instead enter the scorer as a feature.
 
-The earlier NGFLO preprint introduced a neural vehicle--lane scorer, adaptive candidate expansion and solver routing for ferry loading \cite{quachpre}. We retain its ferry benchmark as the first case study and identify the scope of its timing measurements. This article formulates the decision at terminal level and adds a second case with a direct-cost comparator, an independently trained scorer and an exact dynamic-programming reference. Keeping candidate width fixed allows us to compare rankings. Varying width within each ranking shows how much joint assignment flexibility is worth.
+We examine this question in two freight operations. For ferry loading, a graph network ranks compatible lanes and a mixed-integer solver assigns vehicles to ordered slots. For outbound dispatch, a feedforward network ranks eligible doors and a dynamic program computes the least-cost assignment over the retained doors. In both cases we compare restricted assignments with an unrestricted reference. The door experiment also compares a learned ranking with a handling-cost rule at the same shortlist width. This comparison distinguishes the benefit of learning from the benefit of simply giving the optimizer another option.
 
 \section{Related Literature}
 
@@ -243,7 +243,7 @@ Comparison with the full optimum of $J_T$ also requires adding its restriction l
 \section{Ferry benchmark and archived results}
 \label{sec:experiments}
 
-This section reports the completed computational study. The ferry results in this section come from the synthetic benchmark runs reported in the earlier NGFLO preprint \cite{quachpre}. The supplement includes run-level records for the main comparisons. The purpose is therefore to test the internal computational logic of NGFLO, not to claim calibration to a particular vessel or terminal.
+The ferry case uses the Neural-Guided Ferry Loading Optimizer (NGFLO) and the synthetic runs documented by Quach \cite{quachferry}. We use the archived run-level records to examine how the number of retained lanes affects assignment quality and how much solver time can be saved once boarding commitments constrain the remaining decisions.
 
 \subsection{Implementation and benchmark protocol}
 
@@ -515,7 +515,7 @@ At $K=2$, learning recovered eleven additional optimal objective values in aggre
 
 \subsection{Operational interpretation}
 
-The computational evidence suggests that the appropriate role of learning in vehicle-ferry loading is not to replace the exact optimizer. Instead, learning should determine \emph{where} and \emph{when} exact optimization should search aggressively. This separation is particularly important in maritime loading, where a fast but infeasible recommendation is not operationally useful.
+For a dispatcher, the practical choice is how much discretion to give the optimizer when several loads favor the same resource. At the outbound terminal, admitting a third door improved the cost-ranked assignment more than replacing the two-door cost ranking with the learned ranking. On a ferry, the number of vehicles still awaiting commitment affects whether an additional scoring and solve stage is worthwhile. The ferry timings cover solver calls; measuring the full decision cycle would establish whether the gains persist after scoring and model construction.
 
 The final NGFLO architecture can be summarized as
 \begin{equation}
@@ -559,7 +559,7 @@ Fifth, the dynamic study uses a discrete commitment rule. Real terminals may com
 For outbound doors, a two-door learned shortlist recovered 54 of 90 optima. A direct cost ranking reached 78 optima by admitting a third door. For the ferry benchmark, candidate rankings matter most when several vehicles still compete for the same residual lane capacity. On the nine static test manifests, increasing $K$ from eight to twelve lowered the median objective gap from 2.45\% to 0.71\%, at the cost of retaining another 21.2 percentage points of the assignment variables. In ordinary dynamic operation both controllers produced the same loading, deferral and waiting counts on all 27 comparisons. Delaying commitment exposed larger differences in solver time, particularly on two of the balanced-fleet seeds. Heavy fleets showed mixed time differences and a small increase in mean waiting. A field evaluation would need to measure the entire decision cycle on the target hardware, check the vessel's physical loading rules, and test on independently collected manifests.
 
 \section*{Acknowledgements}
-The author acknowledges Professor Xiang Song's collaboration on the published FIFO-batch study \cite{quachsong}, which informed the distinction between selecting a yard release and assigning its receiving resource. This formulation also draws on the author's published studies of stochastic resource allocation and intermodal capacity under disruption \cite{quacharray,quachannals}. An earlier version of the ferry component circulated as an SSRN preprint in connection with the submission to \emph{Results in Applied Mathematics} \cite{quachpre}. That preprint introduced NGFLO and reported the ferry experiments reused here. The general terminal formulation and outbound-door comparison were developed for this version.
+I thank Professor Xiang Song for our work together on yard-to-ferry loading. Studying which vehicles a yard can release next helped me frame the question pursued here: once a load is ready to move, which receiving options should the planner keep open?
 
 \section*{Funding}
 This research received no specific grant from any funding agency in the public, commercial, or not-for-profit sectors.
@@ -801,7 +801,7 @@ doi:10.1016/j.rsma.2025.104369.
 \bibitem{quacharray} N. A. Quach, Optimality-induced stabilization in stochastic networked resource allocation systems. \emph{Array} 30 (2026), 100868. \url{https://doi.org/10.1016/j.array.2026.100868}.
 \bibitem{quachannals} N. A. Quach, Endogenous stabilization of maritime intermodal networks under disruption dynamics: a capacity-geometry framework. \emph{Annals of Operations Research} (2026). \url{https://doi.org/10.1007/s10479-026-07425-1}.
 \bibitem{quachsong} N. A. Quach and X. Song, Endogenous FIFO-batch control for dynamic yard-to-ferry loading: A deterministic two-stage receding-horizon rollout. \emph{Mathematics} 14 (2026), 3342. \url{https://doi.org/10.3390/math14183342}.
-\bibitem{quachpre} N. A. Quach, A neural-guided optimization framework for large-scale dynamic vehicle-ferry loading. SSRN preprint (2026). \url{https://doi.org/10.2139/ssrn.7289248}.
+\bibitem{quachferry} N. A. Quach, A neural-guided optimization framework for large-scale dynamic vehicle-ferry loading. (2026). \url{https://doi.org/10.2139/ssrn.7289248}.
 \end{thebibliography}
 
 \end{document}
